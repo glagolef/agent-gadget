@@ -1,0 +1,6 @@
+{
+  "cardano_processes": "SELECT pid, name, path, cmdline, uid FROM processes WHERE lower(name) LIKE '%cardano%' OR lower(path) LIKE '%cardano%' OR lower(cmdline) LIKE '%cardano%';",
+  "cardano_listeners": "SELECT l.pid, l.address, l.port, l.protocol, COALESCE(p.name, '') AS name, COALESCE(p.path, '') AS path, COALESCE(p.cmdline, '') AS cmdline FROM listening_ports l LEFT JOIN processes p USING (pid) WHERE lower(COALESCE(p.name, '')) LIKE '%cardano%' OR lower(COALESCE(p.path, '')) LIKE '%cardano%' OR lower(COALESCE(p.cmdline, '')) LIKE '%cardano%';",
+  "cardano_users": "SELECT uid, username, directory, shell FROM users WHERE lower(username) LIKE '%cardano%' OR lower(directory) LIKE '%cardano%';",
+  "cardano_systemd_units": "SELECT * FROM systemd_units WHERE lower(id) LIKE '%cardano%' OR lower(fragment_path) LIKE '%cardano%' OR lower(description) LIKE '%cardano%';"
+}

@@ -1,0 +1,23 @@
+{
+  "finding_titles": [
+    "Unsigned non-system launch target"
+  ],
+  "path_prefixes": [
+    "/usr/local/MacGPG2/"
+  ],
+  "path_patterns": [
+    "/Users/.+/Library/Application Support/Steam/"
+  ],
+  "labels": [
+    "org.gpgtools.",
+    "com.amazon.sendtokindle"
+  ],
+  "clients": [],
+  "browser_extension_ids": [
+    "nkbihfbeogaeaoehlefnkodbefgpgknn"
+  ],
+  "process_patterns": [],
+  "evidence_contains": [
+    "Eternl"
+  ]
+}
