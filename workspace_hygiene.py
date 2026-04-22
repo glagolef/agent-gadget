@@ -47,6 +47,14 @@ MESSY_NAME_PATTERNS = (
     re.compile(r"(?i)^untitled"),
 )
 
+ARCHIVE_PATH_PATTERNS = (
+    re.compile(r"(?i)/(?:backup(?:[-_][^/]+)?|archive(?:[-_][^/]+)?)(?:/|$)"),
+    re.compile(r"(?i)/[^/]*\.bak(?:/|$)"),
+    re.compile(r"(?i)/[^/]*_bak(?:/|$)"),
+    re.compile(r"(?i)/[^/]*backup(?:/|$)"),
+    re.compile(r"(?i)/files_\d{6,8}(?:/|$)"),
+)
+
 HYGIENE_SCAN_PRESETS = {
     "default": {
         "description": "General-purpose cleanup defaults.",
@@ -54,6 +62,7 @@ HYGIENE_SCAN_PRESETS = {
         "stale_min_size_mb": 500,
         "clutter_threshold": 25,
         "exclude_dirs": [],
+        "exclude_path_contains": [],
     },
     "mac": {
         "description": "Mac-oriented cleanup defaults for personal workstations.",
@@ -61,6 +70,7 @@ HYGIENE_SCAN_PRESETS = {
         "stale_min_size_mb": 250,
         "clutter_threshold": 30,
         "exclude_dirs": [],
+        "exclude_path_contains": [],
     },
     "linux-live-server": {
         "description": "Conservative cleanup defaults for live Linux servers, avoiding common runtime and node data dirs.",
@@ -80,6 +90,12 @@ HYGIENE_SCAN_PRESETS = {
             "state",
             "tmp",
             "volatile",
+        ],
+        "exclude_path_contains": [
+            "/monitoring/prometheus/data/",
+            "/monitoring/grafana/public/",
+            "/cnode/db",
+            "/dbsync/",
         ],
     },
 }
@@ -143,20 +159,48 @@ def suggest_clean_name(path: Path) -> str | None:
     return f"{clean}{path.suffix}"
 
 
-def iter_files_and_dirs(paths: list[str], excluded_dirs: set[str]) -> tuple[list[Path], list[Path]]:
+def path_is_archive_like(path: Path) -> bool:
+    lowered = str(path).lower()
+    return any(pattern.search(lowered) for pattern in ARCHIVE_PATH_PATTERNS)
+
+
+def should_skip_path(path: Path, excluded_path_fragments: set[str]) -> bool:
+    if not excluded_path_fragments:
+        return False
+    rendered = str(path).lower()
+    return any(fragment in rendered for fragment in excluded_path_fragments)
+
+
+def iter_files_and_dirs(
+    paths: list[str],
+    excluded_dirs: set[str],
+    excluded_path_fragments: set[str],
+) -> tuple[list[Path], list[Path]]:
     files: list[Path] = []
     dirs: list[Path] = []
     for raw in paths:
         root = Path(raw).expanduser().resolve()
+        if should_skip_path(root, excluded_path_fragments):
+            continue
         if root.is_file():
             files.append(root)
             continue
         for current_root, dirnames, filenames in os.walk(root):
             current = Path(current_root)
+            if should_skip_path(current, excluded_path_fragments):
+                dirnames[:] = []
+                continue
             dirs.append(current)
-            dirnames[:] = sorted(name for name in dirnames if name not in excluded_dirs)
+            dirnames[:] = sorted(
+                name
+                for name in dirnames
+                if name not in excluded_dirs and not should_skip_path(current / name, excluded_path_fragments)
+            )
             for filename in filenames:
-                files.append(current / filename)
+                candidate = current / filename
+                if should_skip_path(candidate, excluded_path_fragments):
+                    continue
+                files.append(candidate)
     return files, dirs
 
 
@@ -169,11 +213,15 @@ def apply_scan_preset(args: argparse.Namespace) -> dict[str, Any]:
     if args.clutter_threshold is None:
         args.clutter_threshold = preset["clutter_threshold"]
     args.exclude_dir = list(dict.fromkeys([*preset["exclude_dirs"], *args.exclude_dir]))
+    args.exclude_path_contains = list(
+        dict.fromkeys([*preset.get("exclude_path_contains", []), *args.exclude_path_contains])
+    )
     return preset
 
 
 def choose_duplicate_keep(paths: list[Path]) -> Path:
     def score(path: Path) -> tuple[int, int, int, float]:
+        archive = 1 if path_is_archive_like(path) else 0
         messy = 1 if messy_name_reason(path) else 0
         depth = len(path.parts)
         name_len = len(path.name)
@@ -181,7 +229,7 @@ def choose_duplicate_keep(paths: list[Path]) -> Path:
             mtime = path.stat().st_mtime
         except OSError:
             mtime = 0.0
-        return (messy, depth, name_len, mtime)
+        return (archive, messy, depth, name_len, -mtime)
 
     return min(paths, key=score)
 
@@ -190,7 +238,8 @@ def build_tidy_plan(args: argparse.Namespace) -> dict[str, Any]:
     preset = apply_scan_preset(args)
     excluded_dirs = set(DEFAULT_EXCLUDED_DIRS)
     excluded_dirs.update(args.exclude_dir)
-    files, dirs = iter_files_and_dirs(args.paths, excluded_dirs)
+    excluded_path_fragments = {fragment.lower() for fragment in args.exclude_path_contains}
+    files, dirs = iter_files_and_dirs(args.paths, excluded_dirs, excluded_path_fragments)
 
     size_map: dict[int, list[Path]] = {}
     junk_files: list[dict[str, Any]] = []
@@ -337,6 +386,7 @@ def build_tidy_plan(args: argparse.Namespace) -> dict[str, Any]:
             "stale_min_size_mb": args.stale_min_size_mb,
             "clutter_threshold": args.clutter_threshold,
             "excluded_dirs": sorted(excluded_dirs),
+            "excluded_path_contains": sorted(excluded_path_fragments),
             "review_dir_suggestion": str(Path("~/workspace-hygiene-review").expanduser()),
         },
         "summary": {
@@ -541,6 +591,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use a built-in cleanup preset such as `mac` or `linux-live-server`",
     )
     scan.add_argument("--exclude-dir", action="append", default=[], help="Directory name to skip while scanning")
+    scan.add_argument(
+        "--exclude-path-contains",
+        action="append",
+        default=[],
+        help="Skip any file or directory whose path contains this fragment",
+    )
     scan.add_argument("--min-size", type=int, default=1, help="Minimum file size in bytes for duplicate hashing")
     scan.add_argument(
         "--stale-days",

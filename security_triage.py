@@ -55,6 +55,10 @@ SUSPICIOUS_NAME_PATTERNS = (
     r"stealer",
 )
 
+BENIGN_NAME_PATTERNS = (
+    r"^\[?idle_inject(?:/\d+)?\]?$",
+)
+
 MILD_NAME_TOKENS = ("agentupdate", "browserupdate", "helper", "updater")
 
 SHELL_PATTERNS = (
@@ -75,19 +79,22 @@ SHELL_PATTERNS = (
     r"/bin/bash\s+-c",
 )
 
-HISTORY_PATTERNS = (
-    r"curl\s+.*\|\s*(sh|bash|zsh)",
-    r"wget\s+.*\|\s*(sh|bash|zsh)",
+HIGH_SIGNAL_HISTORY_PATTERNS = (
     r"nc\s+-e",
     r"bash\s+-i\s+>&\s*/dev/tcp/",
     r"mkfifo\s+.+\|\s*/bin/sh",
     r"history\s+-c",
     r"unset\s+HISTFILE",
     r"export\s+HISTFILE=/dev/null",
-    r"chmod\s+777\b",
     r"iptables\s+-F",
     r"nft\s+flush\s+ruleset",
     r"ufw\s+disable",
+)
+
+LOW_SIGNAL_HISTORY_PATTERNS = (
+    r"curl\s+.*\|\s*(sh|bash|zsh)",
+    r"wget\s+.*\|\s*(sh|bash|zsh)",
+    r"chmod\s+777\b",
 )
 
 AUTH_FAILURE_PATTERNS = (
@@ -363,7 +370,9 @@ OSQUERY_QUERY_SETS = {
 
 _CODESIGN_CACHE: dict[str, dict[str, Any]] = {}
 _SHELL_REGEXES = [re.compile(pattern, re.IGNORECASE) for pattern in SHELL_PATTERNS]
-_HISTORY_REGEXES = [re.compile(pattern, re.IGNORECASE) for pattern in HISTORY_PATTERNS]
+_BENIGN_NAME_REGEXES = [re.compile(pattern, re.IGNORECASE) for pattern in BENIGN_NAME_PATTERNS]
+_HIGH_SIGNAL_HISTORY_REGEXES = [re.compile(pattern, re.IGNORECASE) for pattern in HIGH_SIGNAL_HISTORY_PATTERNS]
+_LOW_SIGNAL_HISTORY_REGEXES = [re.compile(pattern, re.IGNORECASE) for pattern in LOW_SIGNAL_HISTORY_PATTERNS]
 _AUTH_FAILURE_REGEXES = [re.compile(pattern, re.IGNORECASE) for pattern in AUTH_FAILURE_PATTERNS]
 _AUTH_SUCCESS_ROOT_REGEXES = [re.compile(pattern, re.IGNORECASE) for pattern in AUTH_SUCCESS_ROOT_PATTERNS]
 _CARDANO_SENSITIVE_REGEXES = [re.compile(pattern, re.IGNORECASE) for pattern in CARDANO_SENSITIVE_NAME_PATTERNS]
@@ -481,6 +490,16 @@ def run_shell(command: str, timeout: int = 20) -> tuple[int, str, str]:
     return run([shell, "-lc", command], timeout=timeout)
 
 
+def systemd_service_state(name: str) -> str | None:
+    if not shutil.which("systemctl"):
+        return None
+    rc, out, err = run(["systemctl", "is-active", name], timeout=10)
+    state = (out or err).strip()
+    if rc == 0 and state:
+        return state
+    return state or None
+
+
 def looks_suspicious_path(path: Path | str | None) -> bool:
     if not path:
         return False
@@ -492,6 +511,8 @@ def looks_suspicious_name(value: str | None) -> bool:
     if not value:
         return False
     lower = value.lower()
+    if any(pattern.search(lower) for pattern in _BENIGN_NAME_REGEXES):
+        return False
     return any(re.search(pattern, lower) for pattern in SUSPICIOUS_NAME_PATTERNS)
 
 
@@ -1616,17 +1637,24 @@ def scan_fail2ban(findings: list[Finding]) -> list[dict[str, Any]]:
         )
         return records
     rc, out, err = run([client, "status"], timeout=20)
-    records.append(
-        normalize_record("fail2ban", {"installed": True, "returncode": rc, "output": out[:2000], "error": err})
-    )
+    record = normalize_record("fail2ban", {"installed": True, "returncode": rc, "output": out[:2000], "error": err})
+    records.append(record)
     if rc != 0:
+        combined = (err or out).strip()
+        lowered = combined.lower()
+        if "permission denied to socket" in lowered or "you must be root" in lowered:
+            service_state = systemd_service_state("fail2ban.service")
+            record["status_requires_root"] = True
+            record["service_state"] = service_state
+            if service_state == "active":
+                return records
         add_finding(
             findings,
             severity="medium",
             category="auth",
             title="fail2ban is installed but status could not be read",
             details="The `fail2ban-client status` command failed. Verify the service is running and readable by this user.",
-            evidence={"error": err or out},
+            evidence={"error": combined, "service_state": record.get("service_state")},
         )
         return records
     if "Jail list:" in out and not out.split("Jail list:", 1)[1].strip():
@@ -1662,11 +1690,16 @@ def scan_shell_history(findings: list[Finding]) -> list[dict[str, Any]]:
         records.append(record)
         if not content:
             continue
-        suspicious = []
+        high_signal = []
+        low_signal = []
         for line in content.splitlines()[-500:]:
-            if any(pattern.search(line) for pattern in _HISTORY_REGEXES):
-                suspicious.append(line[:300])
-        if suspicious:
+            sample = line[:300]
+            if any(pattern.search(line) for pattern in _HIGH_SIGNAL_HISTORY_REGEXES):
+                high_signal.append(sample)
+                continue
+            if any(pattern.search(line) for pattern in _LOW_SIGNAL_HISTORY_REGEXES):
+                low_signal.append(sample)
+        if high_signal:
             add_finding(
                 findings,
                 severity="medium",
@@ -1674,7 +1707,17 @@ def scan_shell_history(findings: list[Finding]) -> list[dict[str, Any]]:
                 title="Suspicious shell history command found",
                 details="Shell history contains commands commonly associated with downloader execution, firewall flushing, or history tampering.",
                 path=str(path),
-                evidence={"path": str(path), "sample": suspicious[:10]},
+                evidence={"path": str(path), "sample": high_signal[:10]},
+            )
+        elif low_signal:
+            add_finding(
+                findings,
+                severity="low",
+                category="history",
+                title="Risky shell history command found",
+                details="Shell history includes operator commands like pipe-to-shell installers or permissive chmod usage that are worth reviewing but can be intentional.",
+                path=str(path),
+                evidence={"path": str(path), "sample": low_signal[:10]},
             )
     return records
 
@@ -1728,6 +1771,21 @@ def scan_integrity_paths(findings: list[Finding], paths: list[str], max_files: i
             if scanned_files >= max_files:
                 records.append(normalize_record("integrity", {"truncated": True, "max_files": max_files}))
                 return records
+            symlink_target: str | None = None
+            if path.is_symlink():
+                try:
+                    symlink_target = os.readlink(path)
+                except OSError as exc:
+                    records.append(normalize_record("integrity", {"path": str(path), "error": str(exc)}))
+                    continue
+                if symlink_target == "/dev/null":
+                    records.append(
+                        normalize_record(
+                            "integrity",
+                            {"path": str(path), "masked": True, "symlink_target": symlink_target},
+                        )
+                    )
+                    continue
             try:
                 resolved = str(path.resolve())
                 stat_result = path.stat()
@@ -1744,6 +1802,7 @@ def scan_integrity_paths(findings: list[Finding], paths: list[str], max_files: i
                 "size": stat_result.st_size,
                 "mtime": int(stat_result.st_mtime),
                 "sha256": sha256_file(path) if should_hash_integrity_file(path) else None,
+                "symlink_target": symlink_target,
             }
             records.append(normalize_record("integrity", record))
             if stat_result.st_mode & stat.S_IWOTH:
@@ -2161,6 +2220,7 @@ def scan_systemd_units(findings: list[Finding]) -> list[dict[str, Any]]:
         Path("~/.local/share/systemd/user").expanduser(),
     ]
     records: list[dict[str, Any]] = []
+    seen_units: set[str] = set()
     plain_shell_wrapper_pattern = re.compile(r"/bin/(?:ba)?sh\s+-c", re.IGNORECASE)
     high_signal_shell_pattern = re.compile(
         r"DYLD_INSERT_LIBRARIES|LD_PRELOAD|curl\s+.*\|\s*(sh|bash|zsh)|wget\s+.*\|\s*(sh|bash|zsh)|"
@@ -2172,6 +2232,7 @@ def scan_systemd_units(findings: list[Finding]) -> list[dict[str, Any]]:
             continue
         for unit_path in sorted(base.glob("*.service")) + sorted(base.glob("*.timer")):
             symlink_target: str | None = None
+            analysis_path = unit_path
             if unit_path.is_symlink():
                 try:
                     symlink_target = os.readlink(unit_path)
@@ -2190,26 +2251,52 @@ def scan_systemd_units(findings: list[Finding]) -> list[dict[str, Any]]:
                         )
                     )
                     continue
-            content, error = read_text(unit_path)
+                try:
+                    analysis_path = unit_path.resolve(strict=True)
+                except OSError as exc:
+                    records.append(
+                        normalize_record(
+                            "systemd_units",
+                            {
+                                "unit_path": str(unit_path),
+                                "unit_name": unit_path.name,
+                                "symlink_target": symlink_target,
+                                "error": str(exc),
+                            },
+                        )
+                    )
+                    continue
+            canonical_unit = str(analysis_path.resolve()) if analysis_path.exists() else str(analysis_path)
+            if canonical_unit in seen_units:
+                continue
+            seen_units.add(canonical_unit)
+            content, error = read_text(analysis_path)
             if error:
                 records.append(
                     normalize_record(
                         "systemd_units",
                         {
-                            "unit_path": str(unit_path),
+                            "unit_path": str(analysis_path),
+                            "discovered_path": str(unit_path) if analysis_path != unit_path else None,
                             "error": error,
                             "symlink_target": symlink_target,
                         },
                     )
                 )
+                if str(unit_path).startswith("/run/systemd/system/"):
+                    continue
                 add_finding(
                     findings,
                     severity="medium",
                     category="systemd",
                     title="Unreadable systemd unit",
                     details="Could not read a systemd unit file.",
-                    path=str(unit_path),
-                    evidence={"unit_path": str(unit_path), "error": error},
+                    path=str(analysis_path),
+                    evidence={
+                        "unit_path": str(analysis_path),
+                        "discovered_path": str(unit_path) if analysis_path != unit_path else None,
+                        "error": error,
+                    },
                 )
                 continue
             parser = configparser.ConfigParser(strict=False, interpolation=None)
@@ -2224,23 +2311,26 @@ def scan_systemd_units(findings: list[Finding]) -> list[dict[str, Any]]:
                     exec_values.append(parser.get("Service", key))
             env_value = parser.get("Service", "Environment", fallback="")
             description = parser.get("Unit", "Description", fallback="")
-            unit_name = unit_path.name
+            unit_name = analysis_path.name
             executables = [str(path) for path in [parse_execstart_value(value) for value in exec_values] if path]
+            display_path = str(analysis_path)
             record = normalize_record(
                 "systemd_units",
                 {
-                    "unit_path": str(unit_path),
+                    "unit_path": display_path,
+                    "discovered_path": str(unit_path) if analysis_path != unit_path else None,
                     "unit_name": unit_name,
                     "description": description,
                     "exec_values": exec_values,
                     "executables": executables,
-                    "mode": file_mode_string(unit_path),
+                    "mode": file_mode_string(analysis_path),
                     "symlink_target": symlink_target,
                 },
             )
             records.append(record)
             evidence = {
-                "unit_path": str(unit_path),
+                "unit_path": display_path,
+                "discovered_path": str(unit_path) if analysis_path != unit_path else None,
                 "unit_name": unit_name,
                 "description": description,
                 "executables": executables,
@@ -2254,11 +2344,11 @@ def scan_systemd_units(findings: list[Finding]) -> list[dict[str, Any]]:
                     category="systemd",
                     title="Suspicious systemd unit name",
                     details="The unit filename or description contains malware-adjacent keywords.",
-                    path=str(unit_path),
+                    path=display_path,
                     evidence=evidence,
                 )
             joined_exec = " ".join(exec_values)
-            standard_system_unit = str(unit_path).startswith(("/usr/lib/systemd/system/", "/lib/systemd/system/"))
+            standard_system_unit = display_path.startswith(("/usr/lib/systemd/system/", "/lib/systemd/system/"))
             plain_shell_wrapper_only = bool(plain_shell_wrapper_pattern.search(joined_exec)) and not bool(
                 high_signal_shell_pattern.search(joined_exec)
             )
@@ -2270,29 +2360,35 @@ def scan_systemd_units(findings: list[Finding]) -> list[dict[str, Any]]:
                     category="systemd",
                     title="Systemd unit uses suspicious shell or preload pattern",
                     details="The unit uses shell-style execution or preload-style environment variables common in persistence tricks.",
-                    path=str(unit_path),
+                    path=display_path,
                     evidence=evidence | {"environment": env_value},
                 )
-            if is_world_writable(unit_path):
+            if is_world_writable(analysis_path):
                 add_finding(
                     findings,
                     severity="high",
                     category="systemd",
                     title="World-writable systemd unit",
                     details="A world-writable unit file can be modified to gain persistence.",
-                    path=str(unit_path),
-                    evidence=evidence | {"mode": file_mode_string(unit_path)},
+                    path=display_path,
+                    evidence=evidence | {"mode": file_mode_string(analysis_path)},
                 )
             for executable in executables:
                 exec_path = Path(executable)
                 if not exec_path.exists():
+                    severity = "low" if standard_system_unit else "medium"
+                    details = (
+                        "A vendor-provided unit references an optional or missing executable. This is often package drift or a conditional runtime path."
+                        if standard_system_unit
+                        else "The unit references an executable that no longer exists."
+                    )
                     add_finding(
                         findings,
-                        severity="medium",
+                        severity=severity,
                         category="systemd",
                         title="Systemd unit points to missing executable",
-                        details="The unit references an executable that no longer exists.",
-                        path=str(unit_path),
+                        details=details,
+                        path=display_path,
                         evidence=evidence | {"executable": executable},
                     )
                     continue
@@ -2303,7 +2399,7 @@ def scan_systemd_units(findings: list[Finding]) -> list[dict[str, Any]]:
                         category="systemd",
                         title="Systemd unit executable lives in a suspicious path",
                         details="The unit points into temp, cache, or downloads-style storage.",
-                        path=str(unit_path),
+                        path=display_path,
                         evidence=evidence | {"executable": executable},
                     )
                 if is_world_writable(exec_path):
